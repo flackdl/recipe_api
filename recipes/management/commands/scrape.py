@@ -91,7 +91,7 @@ class Command(BaseCommand):
         # save search vector
         vector = self._get_search_vector()
         recipe = Recipe.objects.filter(slug=recipe.slug).annotate(vector=vector).first() or recipe
-        recipe.search_vector = vector
+        recipe.search_vector = getattr(recipe, 'vector', None)
         recipe.save()
         self._scrape_recipe_image(recipe, image_url)
         self.stdout.write(self.style.SUCCESS('Completed scraping {}'.format(recipe)))
