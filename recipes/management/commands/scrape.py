@@ -146,15 +146,23 @@ class Command(BaseCommand):
             try:
                 response = requests.get(url, timeout=20, headers=REQUEST_HEADERS)
                 response.raise_for_status()
-                recipe_data = scrape_html(response.content, org_url=response.url, wild_mode=True).to_json()
+                groups = self._ingredient_groups_from_next_data(response.content)
             except Exception as e:
                 logging.warning('failed to fetch/parse %s: %s', url, e)
                 continue
-            if len(recipe_data.get('ingredient_groups') or []) > 1:
-                ingredients = self._convert_ingredient_groups(recipe_data)
-                ingredients = self._replace_recipe_links_to_internal(self._clean_list(ingredients))
-                Recipe.objects.filter(pk=recipe.pk).update(ingredients=ingredients)
-                updated += 1
+            if len(groups) > 1:
+                # only use the grouped list if it accounts for every ingredient already stored
+                current = [i for i in (recipe.ingredients or [])
+                           if not (i.startswith('@@') and i.endswith('@@'))]
+                ingredient_count = sum(len(items) for _, items in groups)
+                if ingredient_count == len(current):
+                    ingredients = self._replace_recipe_links_to_internal(
+                        self._clean_list(self._flatten_ingredient_groups(groups)))
+                    Recipe.objects.filter(pk=recipe.pk).update(ingredients=ingredients)
+                    updated += 1
+                else:
+                    logging.warning('ingredient group count mismatch for %s: doc=%s db=%s',
+                                    url, ingredient_count, len(current))
             if i != 0 and i % 100 == 0:
                 self.stdout.write(self.style.SUCCESS('Checked {} recipes, updated {} so far'.format(i, updated)))
         self.stdout.write(self.style.SUCCESS(
@@ -304,12 +312,46 @@ class Command(BaseCommand):
 
         self.stdout.write(self.style.SUCCESS('Scraped {} recipes total'.format(recipes_scraped)))
 
-    def _convert_ingredient_groups(self, recipe_data: dict) -> list:
+    def _collect_text(self, node):
+        # recursively collect text nodes from a NYT __NEXT_DATA__ rich-text node
+        if isinstance(node, dict):
+            if node.get('type') == 'text' and node.get('text'):
+                yield node['text']
+            for child in node.get('content') or []:
+                yield from self._collect_text(child)
+
+    def _ingredient_groups_from_next_data(self, content) -> list:
+        # parse __NEXT_DATA__ -> scoopRecipe.ingredients.doc into [header, [ingredients]] groups
+        html = etree.HTML(content)
+        script = html.xpath('//script[@id="__NEXT_DATA__"]')
+        if not script or not script[0].text:
+            return []
+        try:
+            data = json.loads(script[0].text)
+            blocks = data['props']['pageProps']['scoopRecipe']['ingredients']['doc']['content']
+        except (ValueError, TypeError, KeyError):
+            return []
+        groups = []
+        for block in blocks:
+            if block.get('type') == 'h3':
+                header = ''.join(self._collect_text(block)).rstrip(':').strip()
+                groups.append([header, []])
+            elif block.get('type') == 'bullet_list':
+                items = [''.join(self._collect_text(item)).strip() for item in block.get('content') or []]
+                items = [item for item in items if item]
+                if groups:
+                    groups[-1][1].extend(items)
+                else:
+                    groups.append(['', items])
+        return groups
+
+    def _flatten_ingredient_groups(self, groups: list) -> list:
         ingredients = []
-        for i, group in enumerate(recipe_data.get('ingredient_groups', [])):
+        for header, items in groups:
             # define as "@@group@@" for UI to recognize a new group
-            ingredients.append('@@' + (group.get('purpose') or f'Group {i+1}') + '@@')
-            ingredients.extend(group.get('ingredients') or [])
+            if header:
+                ingredients.append('@@' + header + '@@')
+            ingredients.extend(items)
         return ingredients
 
     def _scrape_recipe_url(self, url: str) -> Tuple[Recipe, str]:
@@ -331,9 +373,15 @@ class Command(BaseCommand):
         if not recipe_data.get('ingredients'):
             raise Exception(f'skipping recipe {url} without ingredients or instructions')
         # handle ingredient groups by flattening them with special characters defining the group name
-        if len(recipe_data.get('ingredient_groups', [])) > 1:
-            # convert ingredient groups into a custom/flat list
-            recipe_data['ingredients'] = self._convert_ingredient_groups(recipe_data)
+        groups = self._ingredient_groups_from_next_data(response.content)
+        if len(groups) > 1:
+            # only use the grouped list if it accounts for every ingredient the scraper found
+            ingredient_count = sum(len(items) for _, items in groups)
+            if ingredient_count == len(recipe_data.get('ingredients') or []):
+                recipe_data['ingredients'] = self._flatten_ingredient_groups(groups)
+            else:
+                logging.warning('ingredient group count mismatch for %s: doc=%s scraper=%s',
+                                url, ingredient_count, len(recipe_data.get('ingredients') or []))
         # save the recipe
         recipe, _ = Recipe.objects.update_or_create(
             slug=slug,
