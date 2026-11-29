@@ -65,7 +65,8 @@ class Command(BaseCommand):
 
         # validate required args
         if not any([options['urls'], options['recipes'], options['specific_recipe_slug'],
-                    options['categories'], options['clear_unknown_categories']]):
+                    options['categories'], options['clear_unknown_categories'],
+                    options['ingredient_groups']]):
             raise CommandError('Missing argument.  Run with -h to see options')
 
         self._validate_cache_path()
