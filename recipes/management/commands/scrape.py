@@ -55,6 +55,8 @@ class Command(BaseCommand):
         parser.add_argument('--specific-recipe-slug', help='Scrapes a specific recipe')
         parser.add_argument('--force', action='store_true', help='Forces an update')
         parser.add_argument('--categories', action='store_true', help='Backfill typed categories for all recipes')
+        parser.add_argument('--ingredient-groups', action='store_true',
+                            help='Backfill ingredient group headers for all recipes')
         parser.add_argument('--clear-unknown-categories', action='store_true', help='Delete all _UNKNOWN_ categories')
 
     def handle(self, *args, **options):
@@ -76,6 +78,8 @@ class Command(BaseCommand):
             self.scrape_specific_recipe(options['specific_recipe_slug'])
         if options['categories']:
             self.backfill_categories()
+        if options['ingredient_groups']:
+            self.backfill_ingredient_groups()
         if options['clear_unknown_categories']:
             self.clear_unknown_categories()
 
@@ -126,6 +130,37 @@ class Command(BaseCommand):
         self.stdout.write(self.style.SUCCESS('Completed category backfill for {} recipes'.format(len(recipes))))
 
         # rebuild search vectors now that categories have changed
+        vector = self._get_search_vector()
+        self.stdout.write(self.style.SUCCESS('Rebuilding search vectors'))
+        for recipe in Recipe.objects.annotate(vector=vector):
+            recipe.search_vector = recipe.vector
+            recipe.save()
+        self.stdout.write(self.style.SUCCESS('Complete'))
+
+    def backfill_ingredient_groups(self):
+        # re-fetch each recipe page and update only its ingredients with "@@group@@" headers (no image downloads)
+        recipes = list(Recipe.objects.all())
+        updated = 0
+        for i, recipe in enumerate(recipes):
+            url = '{base_url}/recipes/{slug}'.format(base_url=URL_NYT, slug=recipe.slug)
+            try:
+                response = requests.get(url, timeout=20, headers=REQUEST_HEADERS)
+                response.raise_for_status()
+                recipe_data = scrape_html(response.content, org_url=response.url, wild_mode=True).to_json()
+            except Exception as e:
+                logging.warning('failed to fetch/parse %s: %s', url, e)
+                continue
+            if len(recipe_data.get('ingredient_groups') or []) > 1:
+                ingredients = self._convert_ingredient_groups(recipe_data)
+                ingredients = self._replace_recipe_links_to_internal(self._clean_list(ingredients))
+                Recipe.objects.filter(pk=recipe.pk).update(ingredients=ingredients)
+                updated += 1
+            if i != 0 and i % 100 == 0:
+                self.stdout.write(self.style.SUCCESS('Checked {} recipes, updated {} so far'.format(i, updated)))
+        self.stdout.write(self.style.SUCCESS(
+            'Completed ingredient group backfill: updated {} of {} recipes'.format(updated, len(recipes))))
+
+        # rebuild search vectors now that ingredients have changed
         vector = self._get_search_vector()
         self.stdout.write(self.style.SUCCESS('Rebuilding search vectors'))
         for recipe in Recipe.objects.annotate(vector=vector):
