@@ -2,6 +2,7 @@ services:
 
   caddy:
     image: caddy:2.11.9
+    restart: always
     ports:
       - "80:80"
       - "443:443"
@@ -14,6 +15,7 @@ services:
 
   recipes:
     build: .
+    restart: always
     environment:
       DATABASE_URL: postgres://postgres:${DB_PASSWORD:-postgres}@postgres:5432/postgres
     volumes:
@@ -34,6 +36,7 @@ services:
 
   postgres:
     image: postgres:17
+    restart: always
     # NOTE: use "ports" in development
     #ports:
     #  - "5432:5432"
