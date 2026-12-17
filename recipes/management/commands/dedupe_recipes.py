@@ -3,15 +3,15 @@ import os
 import time
 from urllib.parse import unquote, urlparse
 
-import requests
 from django.conf import settings
 from django.core.cache import cache
 from django.core.management.base import BaseCommand
 from django.db import transaction
 
+from recipes.http import get as http_get, RequestException
 from recipes.models import Recipe
 from recipes.management.commands.scrape import Command as ScrapeCommand
-from recipes.management.commands.scrape import REQUEST_HEADERS, URL_NYT
+from recipes.management.commands.scrape import URL_NYT
 
 REQUEST_TIMEOUT = 20
 
@@ -114,13 +114,13 @@ class Command(BaseCommand):
         for slug in slugs:
             url = f'{URL_NYT}/recipes/{slug}'
             try:
-                response = requests.get(url, timeout=REQUEST_TIMEOUT, headers=REQUEST_HEADERS)
+                response = http_get(url, timeout=REQUEST_TIMEOUT)
                 final = unquote(os.path.basename(urlparse(response.url).path.rstrip('/')))
                 if final in slugs:
                     return final
                 if final.lower() in lower_map:
                     return lower_map[final.lower()]
-            except requests.RequestException:
+            except RequestException:
                 pass
             time.sleep(self.delay)
         return None

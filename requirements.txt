@@ -7,4 +7,5 @@ Markdown==3.2.1
 django-filter==23.2
 gunicorn==20.0.4
 psycopg2-binary==2.9.7
-recipe_scrapers==15.9.0
+recipe-scrapers==15.14.0
+curl_cffi==0.17.1

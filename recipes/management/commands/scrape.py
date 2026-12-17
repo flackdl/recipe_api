@@ -2,13 +2,11 @@ import errno
 import gzip
 import os
 import re
-import shutil
 import sys
 import json
 import logging
 from typing import Union, Tuple
 from urllib.parse import urlparse
-import requests
 from django.contrib.postgres.aggregates import StringAgg
 from lxml import etree
 from django.conf import settings
@@ -18,18 +16,11 @@ from django.core.cache import cache
 from recipe_scrapers import scrape_html
 
 from recipe_api.settings import POSTGRES_LANGUAGE_UNACCENT
+from recipes.http import get as http_get, RequestException
 from recipes.models import Recipe, Category
 
 CACHE_DIR = '/tmp/recipes'
 URL_NYT = 'https://cooking.nytimes.com'
-REQUEST_HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
-    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
-    'Accept-Language': 'en-US,en;q=0.5',
-    'Accept-Encoding': 'gzip, deflate, br',
-    'Connection': 'keep-alive',
-    'Upgrade-Insecure-Requests': '1',
-}
 
 SITEMAP_LEGACY_RECIPES = 'https://www.nytimes.com/sitemaps/www.nytimes.com/recipes_00000.xml.gz'
 SITEMAP_COOKING_INDEX = 'https://www.nytimes.com/sitemaps/new/cooking.xml.gz'
@@ -57,6 +48,8 @@ class Command(BaseCommand):
         parser.add_argument('--categories', action='store_true', help='Backfill typed categories for all recipes')
         parser.add_argument('--ingredient-groups', action='store_true',
                             help='Backfill ingredient group headers for all recipes')
+        parser.add_argument('--instructions', action='store_true',
+                            help='Backfill instructions for recipes corrupted by the scraper')
         parser.add_argument('--clear-unknown-categories', action='store_true', help='Delete all _UNKNOWN_ categories')
 
     def handle(self, *args, **options):
@@ -66,7 +59,7 @@ class Command(BaseCommand):
         # validate required args
         if not any([options['urls'], options['recipes'], options['specific_recipe_slug'],
                     options['categories'], options['clear_unknown_categories'],
-                    options['ingredient_groups']]):
+                    options['ingredient_groups'], options['instructions']]):
             raise CommandError('Missing argument.  Run with -h to see options')
 
         self._validate_cache_path()
@@ -81,6 +74,8 @@ class Command(BaseCommand):
             self.backfill_categories()
         if options['ingredient_groups']:
             self.backfill_ingredient_groups()
+        if options['instructions']:
+            self.backfill_instructions()
         if options['clear_unknown_categories']:
             self.clear_unknown_categories()
 
@@ -120,9 +115,9 @@ class Command(BaseCommand):
         for i, recipe in enumerate(recipes):
             url = '{base_url}/recipes/{slug}'.format(base_url=URL_NYT, slug=recipe.slug)
             try:
-                response = requests.get(url, timeout=20, headers=REQUEST_HEADERS)
+                response = http_get(url, timeout=20)
                 response.raise_for_status()
-            except requests.exceptions.RequestException as e:
+            except RequestException as e:
                 logging.warning('failed to fetch %s: %s', url, e)
                 continue
             recipe.categories.set(self._categories_from_tags(response.content))
@@ -145,7 +140,7 @@ class Command(BaseCommand):
         for i, recipe in enumerate(recipes):
             url = '{base_url}/recipes/{slug}'.format(base_url=URL_NYT, slug=recipe.slug)
             try:
-                response = requests.get(url, timeout=20, headers=REQUEST_HEADERS)
+                response = http_get(url, timeout=20)
                 response.raise_for_status()
                 groups = self._ingredient_groups_from_next_data(response.content)
             except Exception as e:
@@ -176,6 +171,34 @@ class Command(BaseCommand):
             recipe.search_vector = recipe.vector
             recipe.save()
         self.stdout.write(self.style.SUCCESS('Complete'))
+
+    def backfill_instructions(self):
+        # re-fetch recipes whose instructions were corrupted by the recipe_scrapers
+        # HowToSection dict-itemListElement bug (rendered as '@type'/'text'/'url' steps)
+        # and update only their instructions.
+        junk = ('@type', 'text', 'url')
+        recipes = list(Recipe.objects.filter(instructions__overlap=list(junk)))
+        updated = 0
+        for i, recipe in enumerate(recipes):
+            url = '{base_url}/recipes/{slug}'.format(base_url=URL_NYT, slug=recipe.slug)
+            try:
+                response = http_get(url, timeout=20)
+                response.raise_for_status()
+                scraper = scrape_html(response.content, org_url=response.url, wild_mode=True)
+                instructions = self._replace_recipe_links_to_internal(
+                    self._clean_list(scraper.instructions_list()))
+            except Exception as e:
+                logging.warning('failed to fetch/parse %s: %s', url, e)
+                continue
+            if any(x in junk for x in instructions):
+                logging.warning('instructions still malformed for %s, skipping', url)
+                continue
+            Recipe.objects.filter(pk=recipe.pk).update(instructions=instructions)
+            updated += 1
+            if i != 0 and i % 100 == 0:
+                self.stdout.write(self.style.SUCCESS('Fixed {} recipes so far'.format(updated)))
+        self.stdout.write(self.style.SUCCESS(
+            'Completed instruction backfill: updated {} of {} recipes'.format(updated, len(recipes))))
 
     def clear_unknown_categories(self):
         deleted, _ = Category.objects.filter(type=Category.TYPE_UNKNOWN).delete()
@@ -219,9 +242,9 @@ class Command(BaseCommand):
     def _fetch_sitemap(self, url):
         # fetch a sitemap (gzip or plain XML) and return its <loc> urls
         try:
-            response = requests.get(url, timeout=30, headers=REQUEST_HEADERS)
+            response = http_get(url, timeout=30)
             response.raise_for_status()
-        except requests.exceptions.RequestException as e:
+        except RequestException as e:
             logging.warning('failed to fetch sitemap %s: %s', url, e)
             self.stdout.write(self.style.ERROR('Failed to fetch sitemap {}'.format(url)))
             return []
@@ -359,7 +382,7 @@ class Command(BaseCommand):
         # return Recipe and external image url
 
         # fetch url
-        response = requests.get(url, timeout=20, headers=REQUEST_HEADERS)
+        response = http_get(url, timeout=20)
         # resolve the canonical slug from the final url (old slugs redirect to the current one)
         final_url = response.url
         slug = os.path.basename(urlparse(final_url).path)
@@ -420,12 +443,13 @@ class Command(BaseCommand):
         if not os.path.exists(image_path_file):
 
             # fetch image
-            response = requests.get(image_url, stream=True, timeout=20)
+            response = http_get(image_url, stream=True, timeout=20)
             response.raise_for_status()
 
             # write to the static "output" directory
             with open(image_path_file, 'wb') as out_file:
-                shutil.copyfileobj(response.raw, out_file)
+                for chunk in response.iter_content(chunk_size=8192):
+                    out_file.write(chunk)
 
         # save the recipe with the new image path
         recipe.image_path = f'{settings.STATIC_URL}recipes/{image_name}'
