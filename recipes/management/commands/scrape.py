@@ -5,6 +5,7 @@ import re
 import sys
 import json
 import logging
+import time
 from typing import Union, Tuple
 from urllib.parse import urlparse
 from django.contrib.postgres.aggregates import StringAgg
@@ -50,11 +51,14 @@ class Command(BaseCommand):
                             help='Backfill ingredient group headers for all recipes')
         parser.add_argument('--instructions', action='store_true',
                             help='Backfill instructions for recipes corrupted by the scraper')
+        parser.add_argument('--delay', type=float, default=2.0,
+                            help='Seconds to wait between backfill network requests (default: 2.0)')
         parser.add_argument('--clear-unknown-categories', action='store_true', help='Delete all _UNKNOWN_ categories')
 
     def handle(self, *args, **options):
 
         self.force = options['force']
+        self.delay = options['delay']
 
         # validate required args
         if not any([options['urls'], options['recipes'], options['specific_recipe_slug'],
@@ -175,28 +179,37 @@ class Command(BaseCommand):
     def backfill_instructions(self):
         # re-fetch recipes whose instructions were corrupted by the recipe_scrapers
         # HowToSection dict-itemListElement bug (rendered as '@type'/'text'/'url' steps)
-        # and update only their instructions.
+        # and update only their instructions. NYT sits behind DataDome, which rate-limits
+        # rapid fetches, so each recipe is fetched with retries/backoff and a delay.
         junk = ('@type', 'text', 'url')
         recipes = list(Recipe.objects.filter(instructions__overlap=list(junk)))
         updated = 0
         for i, recipe in enumerate(recipes):
             url = '{base_url}/recipes/{slug}'.format(base_url=URL_NYT, slug=recipe.slug)
-            try:
-                response = http_get(url, timeout=20)
-                response.raise_for_status()
-                scraper = scrape_html(response.content, org_url=response.url, wild_mode=True)
-                instructions = self._replace_recipe_links_to_internal(
-                    self._clean_list(scraper.instructions_list()))
-            except Exception as e:
-                logging.warning('failed to fetch/parse %s: %s', url, e)
+            instructions = None
+            for attempt in range(3):
+                try:
+                    response = http_get(url, timeout=20)
+                    if response.status_code == 403:
+                        raise Exception('DataDome blocked request (403)')
+                    response.raise_for_status()
+                    scraper = scrape_html(response.content, org_url=response.url, wild_mode=True)
+                    instructions = self._replace_recipe_links_to_internal(
+                        self._clean_list(scraper.instructions_list()))
+                    break
+                except Exception as e:
+                    logging.warning('attempt %d failed for %s: %s', attempt + 1, url, e)
+                    time.sleep(2 ** attempt)  # 1s, 2s, 4s backoff
+            if instructions is None:
                 continue
             if any(x in junk for x in instructions):
                 logging.warning('instructions still malformed for %s, skipping', url)
                 continue
             Recipe.objects.filter(pk=recipe.pk).update(instructions=instructions)
             updated += 1
-            if i != 0 and i % 100 == 0:
+            if i != 0 and i % 25 == 0:
                 self.stdout.write(self.style.SUCCESS('Fixed {} recipes so far'.format(updated)))
+            time.sleep(self.delay)
         self.stdout.write(self.style.SUCCESS(
             'Completed instruction backfill: updated {} of {} recipes'.format(updated, len(recipes))))
 
