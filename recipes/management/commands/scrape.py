@@ -119,14 +119,14 @@ class Command(BaseCommand):
         for i, recipe in enumerate(recipes):
             url = '{base_url}/recipes/{slug}'.format(base_url=URL_NYT, slug=recipe.slug)
             try:
-                response = http_get(url, timeout=20)
-                response.raise_for_status()
+                response = http_get(url, timeout=20, retries=3)
             except RequestException as e:
                 logging.warning('failed to fetch %s: %s', url, e)
                 continue
             recipe.categories.set(self._categories_from_tags(response.content))
             if i != 0 and i % 100 == 0:
                 self.stdout.write(self.style.SUCCESS('Backfilled {} recipes so far'.format(i)))
+            time.sleep(self.delay)
         self.stdout.write(self.style.SUCCESS('Completed category backfill for {} recipes'.format(len(recipes))))
 
         # rebuild search vectors now that categories have changed
@@ -144,8 +144,7 @@ class Command(BaseCommand):
         for i, recipe in enumerate(recipes):
             url = '{base_url}/recipes/{slug}'.format(base_url=URL_NYT, slug=recipe.slug)
             try:
-                response = http_get(url, timeout=20)
-                response.raise_for_status()
+                response = http_get(url, timeout=20, retries=3)
                 groups = self._ingredient_groups_from_next_data(response.content)
             except Exception as e:
                 logging.warning('failed to fetch/parse %s: %s', url, e)
@@ -165,6 +164,7 @@ class Command(BaseCommand):
                                     url, ingredient_count, len(current))
             if i != 0 and i % 100 == 0:
                 self.stdout.write(self.style.SUCCESS('Checked {} recipes, updated {} so far'.format(i, updated)))
+            time.sleep(self.delay)
         self.stdout.write(self.style.SUCCESS(
             'Completed ingredient group backfill: updated {} of {} recipes'.format(updated, len(recipes))))
 
@@ -186,21 +186,13 @@ class Command(BaseCommand):
         updated = 0
         for i, recipe in enumerate(recipes):
             url = '{base_url}/recipes/{slug}'.format(base_url=URL_NYT, slug=recipe.slug)
-            instructions = None
-            for attempt in range(3):
-                try:
-                    response = http_get(url, timeout=20)
-                    if response.status_code == 403:
-                        raise Exception('DataDome blocked request (403)')
-                    response.raise_for_status()
-                    scraper = scrape_html(response.content, org_url=response.url, wild_mode=True)
-                    instructions = self._replace_recipe_links_to_internal(
-                        self._clean_list(scraper.instructions_list()))
-                    break
-                except Exception as e:
-                    logging.warning('attempt %d failed for %s: %s', attempt + 1, url, e)
-                    time.sleep(2 ** attempt)  # 1s, 2s, 4s backoff
-            if instructions is None:
+            try:
+                response = http_get(url, timeout=20, retries=3)
+                scraper = scrape_html(response.content, org_url=response.url, wild_mode=True)
+                instructions = self._replace_recipe_links_to_internal(
+                    self._clean_list(scraper.instructions_list()))
+            except Exception as e:
+                logging.warning('failed to fetch/parse %s: %s', url, e)
                 continue
             if any(x in junk for x in instructions):
                 logging.warning('instructions still malformed for %s, skipping', url)
@@ -255,8 +247,7 @@ class Command(BaseCommand):
     def _fetch_sitemap(self, url):
         # fetch a sitemap (gzip or plain XML) and return its <loc> urls
         try:
-            response = http_get(url, timeout=30)
-            response.raise_for_status()
+            response = http_get(url, timeout=30, retries=3)
         except RequestException as e:
             logging.warning('failed to fetch sitemap %s: %s', url, e)
             self.stdout.write(self.style.ERROR('Failed to fetch sitemap {}'.format(url)))
@@ -289,6 +280,7 @@ class Command(BaseCommand):
             slug = self._slug_from_loc(loc)
             if slug:
                 slugs.add(slug)
+        time.sleep(self.delay)
 
         # newer cooking.nytimes.com recipes (index -> monthly sitemaps)
         for index_loc in self._fetch_sitemap(SITEMAP_COOKING_INDEX):
@@ -296,6 +288,7 @@ class Command(BaseCommand):
                 slug = self._slug_from_loc(loc)
                 if slug:
                     slugs.add(slug)
+            time.sleep(self.delay)
 
         slugs = sorted(slugs)
 
@@ -333,6 +326,7 @@ class Command(BaseCommand):
             except Exception as e:
                 logging.exception(e)
                 logging.warning('ERROR scraping url {}'.format(url))
+                time.sleep(self.delay)
                 continue
 
             # scrape image
@@ -346,6 +340,7 @@ class Command(BaseCommand):
                 self.stdout.write(self.style.SUCCESS('Scraped {} recipes so far'.format(i)))
 
             recipes_scraped += 1
+            time.sleep(self.delay)
 
         self.stdout.write(self.style.SUCCESS('Scraped {} recipes total'.format(recipes_scraped)))
 
@@ -395,7 +390,7 @@ class Command(BaseCommand):
         # return Recipe and external image url
 
         # fetch url
-        response = http_get(url, timeout=20)
+        response = http_get(url, timeout=20, retries=3)
         # resolve the canonical slug from the final url (old slugs redirect to the current one)
         final_url = response.url
         slug = os.path.basename(urlparse(final_url).path)

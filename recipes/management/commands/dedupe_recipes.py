@@ -25,7 +25,7 @@ class Command(BaseCommand):
         parser.add_argument('--delete-images', action='store_true', help='Delete orphaned image files for removed rows')
         parser.add_argument('--csv', default='/tmp/recipes/recipe_duplicates.csv', help='Write report to CSV file')
         parser.add_argument('--max-groups', type=int, default=0, help='Limit to the first N groups (for testing)')
-        parser.add_argument('--delay', type=float, default=0.2, help='Seconds to wait between network requests')
+        parser.add_argument('--delay', type=float, default=2.0, help='Seconds to wait between network requests')
 
     def handle(self, *args, **options):
         self.apply = options['apply']
@@ -114,7 +114,7 @@ class Command(BaseCommand):
         for slug in slugs:
             url = f'{URL_NYT}/recipes/{slug}'
             try:
-                response = http_get(url, timeout=REQUEST_TIMEOUT)
+                response = http_get(url, timeout=REQUEST_TIMEOUT, retries=3)
                 final = unquote(os.path.basename(urlparse(response.url).path.rstrip('/')))
                 if final in slugs:
                     return final
